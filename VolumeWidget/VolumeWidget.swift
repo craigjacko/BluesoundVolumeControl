@@ -48,13 +48,6 @@ struct PlayerEntityQuery: EntityQuery, EntityStringQuery {
                 || "\(player.port)".contains(query)
         }.map { PlayerEntity(PlayerStore.applyingDisplayName($0)) }
     }
-
-    func defaultResult() async -> PlayerEntity? {
-        if let selected = PlayerStore.selectedPlayer() {
-            return PlayerEntity(PlayerStore.applyingDisplayName(selected))
-        }
-        return PlayerStore.knownPlayers().first.map { PlayerEntity(PlayerStore.applyingDisplayName($0)) }
-    }
 }
 
 struct SelectPlayerIntent: WidgetConfigurationIntent {
@@ -68,56 +61,6 @@ struct SelectPlayerIntent: WidgetConfigurationIntent {
 
     init(player: PlayerEntity?) {
         self.player = player
-    }
-}
-
-struct AdjustVolumeIntent: AppIntent {
-    static var title: LocalizedStringResource = "Adjust Bluesound Volume"
-    static var description = IntentDescription("Raises or lowers one Bluesound player.")
-    static var isDiscoverable: Bool = false
-    static var supportedModes: IntentModes = .background
-
-    @Parameter(title: "Player")
-    var playerID: String
-
-    @Parameter(title: "Change")
-    var delta: Int
-
-    init() {
-        playerID = ""
-        delta = 0
-    }
-
-    init(playerID: String, delta: Int) {
-        self.playerID = playerID
-        self.delta = delta
-    }
-
-    func perform() async throws -> some IntentResult {
-        guard let player = PlayerStore.player(id: playerID) else { return .result() }
-        do {
-            let current = try await currentLevel(of: player)
-            let updated = try await BluesoundClient.setVolume(
-                BluesoundClient.roundedStep(current, delta: delta),
-                of: player
-            )
-            PlayerStore.saveVolume(updated, for: player.id)
-        } catch {
-            return .result()
-        }
-        WidgetCenter.shared.reloadTimelines(ofKind: PlayerStore.widgetKind)
-        return .result()
-    }
-
-    /// The player is the shared volume. A saved number on this phone can be stale.
-    private func currentLevel(of player: BluesoundPlayer) async throws -> Int {
-        if let level = try? await BluesoundClient.volume(of: player), (0...100).contains(level) {
-            return level
-        }
-        if let saved = PlayerStore.lastVolume(for: player.id), (0...100).contains(saved) {
-            return saved
-        }
-        throw BluesoundError.badResponse
     }
 }
 
@@ -143,8 +86,7 @@ struct VolumeProvider: AppIntentTimelineProvider {
 
     func timeline(for configuration: SelectPlayerIntent, in context: Context) async -> Timeline<VolumeEntry> {
         let current = await entry(for: configuration)
-        // The app reloads widgets after it reads the players. This is only a backup.
-        let refresh = Date.now.addingTimeInterval(15 * 60)
+        let refresh = Date.now.addingTimeInterval(PlayerStore.widgetRefreshInterval)
         return Timeline(entries: [current], policy: .after(refresh))
     }
 
@@ -170,13 +112,20 @@ struct VolumeProvider: AppIntentTimelineProvider {
             )
         }
 
+        // The level just written is what the tap should show. Reading the player
+        // again holds up the widget and can still come back with the old level.
+        if let saved = PlayerStore.lastVolume(for: player.id), PlayerStore.volumeIsFresh(player.id) {
+            return VolumeEntry(date: .now, playerID: player.id, playerName: player.name, volume: saved, message: nil)
+        }
+
         do {
             let level = try await BluesoundClient.volume(of: player)
             guard (0...100).contains(level) else {
                 return VolumeEntry(date: .now, playerID: player.id, playerName: player.name, volume: nil, message: "Fixed volume")
             }
-            PlayerStore.saveVolume(level, for: player.id)
-            return VolumeEntry(date: .now, playerID: player.id, playerName: player.name, volume: level, message: nil)
+            PlayerStore.saveVolume(level, for: player.id, onlyIfStale: true)
+            let shown = PlayerStore.lastVolume(for: player.id) ?? level
+            return VolumeEntry(date: .now, playerID: player.id, playerName: player.name, volume: shown, message: nil)
         } catch {
             let saved = PlayerStore.lastVolume(for: player.id)
             return VolumeEntry(
@@ -189,15 +138,11 @@ struct VolumeProvider: AppIntentTimelineProvider {
         }
     }
 
+    /// Only the player saved on this widget. Choosing a player in the app does not retarget it.
     private func resolvedPlayer(_ configuration: SelectPlayerIntent) -> BluesoundPlayer? {
-        let player: BluesoundPlayer?
-        if let chosen = configuration.player {
-            player = PlayerStore.player(id: chosen.id)
-                ?? BluesoundPlayer(name: chosen.name, host: chosen.host, port: chosen.port)
-        } else {
-            player = PlayerStore.selectedPlayer()
-        }
-        guard let player else { return nil }
+        guard let chosen = configuration.player else { return nil }
+        let player = PlayerStore.player(id: chosen.id)
+            ?? BluesoundPlayer(name: chosen.name, host: chosen.host, port: chosen.port)
         return PlayerStore.applyingDisplayName(player)
     }
 }

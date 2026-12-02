@@ -146,7 +146,6 @@ final class PlayerBrowser {
             if players.count == 1, let only = players.first {
                 self.selected = only
                 PlayerStore.save(player: only)
-                WidgetCenter.shared.reloadTimelines(ofKind: PlayerStore.widgetKind)
             }
             return
         }
@@ -166,7 +165,6 @@ final class PlayerBrowser {
         guard match != previous else { return }
         selected = match
         PlayerStore.save(player: match)
-        WidgetCenter.shared.reloadTimelines(ofKind: PlayerStore.widgetKind)
     }
 
     private nonisolated static func ordered(_ lhs: BluesoundPlayer, _ rhs: BluesoundPlayer) -> Bool {

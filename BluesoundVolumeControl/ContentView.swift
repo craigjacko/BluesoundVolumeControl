@@ -18,31 +18,31 @@ struct ContentView: View {
             List {
                 Section {
                     DisclosureGroup(isExpanded: $playersExpanded) {
-                    if browser.players.isEmpty {
-                        Text(browser.statusMessage)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(browser.listedPlayers) { player in
-                            Button {
-                                select(player)
-                            } label: {
-                                HStack {
-                                    VStack(alignment: .leading) {
-                                        Text(browser.displayName(for: player))
-                                        Text("\(player.host):\(player.port)")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                    if player.id == browser.selected?.id {
-                                        Image(systemName: "checkmark")
-                                            .foregroundStyle(.tint)
+                        if browser.players.isEmpty {
+                            Text(browser.statusMessage)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            ForEach(browser.listedPlayers) { player in
+                                Button {
+                                    select(player)
+                                } label: {
+                                    HStack {
+                                        VStack(alignment: .leading) {
+                                            Text(browser.displayName(for: player))
+                                            Text("\(player.host):\(player.port)")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                        if player.id == browser.selected?.id {
+                                            Image(systemName: "checkmark")
+                                                .foregroundStyle(.tint)
+                                        }
                                     }
                                 }
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
                         }
-                    }
                     } label: {
                         Text("Players")
                     }
@@ -133,7 +133,7 @@ struct ContentView: View {
             guard scenePhase == .active else { return }
             while !Task.isCancelled {
                 await syncVolumes()
-                try? await Task.sleep(for: .seconds(15))
+                try? await Task.sleep(for: .seconds(PlayerStore.foregroundPollInterval))
             }
         }
         .onChange(of: widgetNameFocused) { _, focused in
@@ -170,13 +170,12 @@ struct ContentView: View {
     private func select(_ player: BluesoundPlayer) {
         browser.selected = player
         PlayerStore.save(player: player)
-        WidgetCenter.shared.reloadTimelines(ofKind: PlayerStore.widgetKind)
     }
 
-    /// Pulls every saved player so widgets on this phone match the players, not an old local number.
+    /// Re-reads every saved player and reloads widgets from that same snapshot.
     private func syncVolumes() async {
         let generation = volumeGeneration
-        let levels = await VolumeSync.refreshPlayers()
+        let levels = await VolumeSync.refreshPlayers(forceReload: true)
         guard generation == volumeGeneration, !sliderIsEditing else { return }
         guard let selected = browser.selected, let level = levels[selected.id] else { return }
         volume = Double(level)
@@ -186,6 +185,9 @@ struct ContentView: View {
     private func refreshVolume() async {
         let generation = volumeGeneration
         guard let player = browser.selected else { return }
+        if let saved = PlayerStore.lastVolume(for: player.id), (0...100).contains(saved) {
+            volume = Double(saved)
+        }
         do {
             let level = try await BluesoundClient.volume(of: player)
             guard generation == volumeGeneration else { return }
@@ -220,11 +222,10 @@ struct ContentView: View {
         guard let player = browser.selected else { return }
         do {
             let level = try await BluesoundClient.setVolume(target, of: player)
+            _ = await VolumeSync.refreshPlayers(forceReload: true, pinned: [player.id: level])
             guard generation == volumeGeneration else { return }
             volume = Double(level)
             status = nil
-            PlayerStore.saveVolume(level, for: player.id)
-            WidgetCenter.shared.reloadTimelines(ofKind: PlayerStore.widgetKind)
         } catch {
             guard generation == volumeGeneration else { return }
             status = "Can't change the volume."

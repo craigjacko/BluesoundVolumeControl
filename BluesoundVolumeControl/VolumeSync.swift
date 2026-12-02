@@ -3,7 +3,11 @@ import Foundation
 import UIKit
 import WidgetKit
 
-/// Reads every saved player on the local network and refreshes this phone's widgets.
+/// Reads the players on the local network and updates this device's widgets.
+///
+/// The player is the shared volume. Each phone reads it on its own schedule, so a
+/// change made on one device shows up on the others. This does not follow the
+/// player selected in the app.
 nonisolated enum VolumeSync {
     nonisolated static let taskIdentifier = "com.seajack0.bluesoundcontrol.volume-refresh"
     private static var didRegister = false
@@ -22,7 +26,7 @@ nonisolated enum VolumeSync {
 
     nonisolated static func schedule() async {
         let request = BGAppRefreshTaskRequest(identifier: taskIdentifier)
-        request.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
+        request.earliestBeginDate = Date(timeIntervalSinceNow: PlayerStore.volumeRefreshInterval)
         try? await BGTaskScheduler.shared.submitTaskRequest(request)
     }
 
@@ -38,7 +42,7 @@ nonisolated enum VolumeSync {
                 }
             }
             Task {
-                await refreshPlayers()
+                await refreshPlayers(forceReload: true)
                 await MainActor.run {
                     guard completion.finish() else { return }
                     application.endBackgroundTask(identifier)
@@ -48,12 +52,35 @@ nonisolated enum VolumeSync {
     }
 
     /// Saves each level the players actually report. A missed player keeps its previous number.
+    ///
+    /// `pinned` wins over a read from the same pass, so a volume this device just set
+    /// is the number widgets show. Widgets reload when a level changed, or when
+    /// `forceReload` is set, so they match the snapshot the app is showing.
     @discardableResult
-    nonisolated static func refreshPlayers() async -> [String: Int] {
-        let players = PlayerStore.knownPlayers()
-        guard !players.isEmpty else { return [:] }
+    nonisolated static func refreshPlayers(
+        forceReload: Bool = false,
+        pinned: [String: Int] = [:]
+    ) async -> [String: Int] {
+        let players = PlayerStore.knownPlayers().filter { pinned[$0.id] == nil }
+        var levels = await readVolumes(of: players)
+        for (id, level) in pinned {
+            levels[id] = level
+        }
+        var changed = false
+        for (id, level) in levels {
+            if PlayerStore.saveVolume(level, for: id) {
+                changed = true
+            }
+        }
+        if changed || forceReload {
+            WidgetCenter.shared.reloadTimelines(ofKind: PlayerStore.widgetKind)
+        }
+        return levels
+    }
 
-        let levels = await withTaskGroup(of: (String, Int)?.self) { group in
+    private nonisolated static func readVolumes(of players: [BluesoundPlayer]) async -> [String: Int] {
+        guard !players.isEmpty else { return [:] }
+        return await withTaskGroup(of: (String, Int)?.self) { group in
             for player in players {
                 group.addTask {
                     guard !Task.isCancelled else { return nil }
@@ -70,13 +97,6 @@ nonisolated enum VolumeSync {
             }
             return found
         }
-
-        guard !levels.isEmpty else { return [:] }
-        for (id, level) in levels {
-            PlayerStore.saveVolume(level, for: id)
-        }
-        WidgetCenter.shared.reloadTimelines(ofKind: PlayerStore.widgetKind)
-        return levels
     }
 
     private nonisolated static func handle(_ task: BGAppRefreshTask) {

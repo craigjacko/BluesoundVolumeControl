@@ -5,9 +5,23 @@ nonisolated enum PlayerStore {
     nonisolated static let appGroupID = "group.com.seajack0.bluesoundcontrol"
     nonisolated static let widgetKind = "BluesoundVolume"
 
+    /// How often the app, in the background, re-reads the players.
+    nonisolated static let volumeRefreshInterval: TimeInterval = 5 * 60
+
+    /// How often a widget reads its player while the app is closed.
+    nonisolated static let widgetRefreshInterval: TimeInterval = 60
+
+    /// How often the open app re-reads players and pushes that snapshot to its widgets.
+    nonisolated static let foregroundPollInterval: TimeInterval = 15
+
+    /// A snapshot newer than this is shown as-is. Reading the player again can
+    /// still return the previous level, and it delays the widget.
+    nonisolated static let snapshotFreshInterval: TimeInterval = 30
+
     nonisolated private static let playerKey = "selectedPlayer"
     nonisolated private static let knownPlayersKey = "knownPlayers"
     nonisolated private static let volumesKey = "volumesByPlayer"
+    nonisolated private static let volumeDatesKey = "volumeDates"
     nonisolated private static let legacyVolumeKey = "lastVolume"
     nonisolated private static let displayNamesKey = "displayNames"
 
@@ -98,14 +112,39 @@ nonisolated enum PlayerStore {
         return BluesoundPlayer(name: host, host: host, port: port)
     }
 
-    nonisolated static func saveVolume(_ level: Int, for playerID: String) {
+    /// Stores the level a player reported. Returns true when that stored number changes.
+    ///
+    /// Pass `onlyIfStale` from a widget read so it cannot replace a level just set.
+    @discardableResult
+    nonisolated static func saveVolume(
+        _ level: Int,
+        for playerID: String,
+        onlyIfStale: Bool = false
+    ) -> Bool {
+        if onlyIfStale, volumeIsFresh(playerID) { return false }
         var volumes = volumeMap()
-        volumes[playerID] = level
-        guard let data = try? JSONEncoder().encode(volumes) else { return }
-        defaults.set(data, forKey: volumesKey)
+        let changed = volumes[playerID] != level
+        if changed {
+            volumes[playerID] = level
+            guard let data = try? JSONEncoder().encode(volumes) else { return false }
+            defaults.set(data, forKey: volumesKey)
+        }
+        markFresh(playerID)
+        flush()
+        return changed
+    }
+
+    /// True when the app, or a recent player read, confirmed this level moments ago.
+    nonisolated static func volumeIsFresh(
+        _ playerID: String,
+        within interval: TimeInterval = snapshotFreshInterval
+    ) -> Bool {
+        guard lastVolume(for: playerID) != nil, let date = volumeDates()[playerID] else { return false }
+        return Date().timeIntervalSince(date) < interval
     }
 
     nonisolated static func lastVolume(for playerID: String) -> Int? {
+        flush()
         if let level = volumeMap()[playerID] { return level }
         guard let selected = selectedPlayer(), selected.id == playerID,
               defaults.object(forKey: legacyVolumeKey) != nil else { return nil }
@@ -115,5 +154,26 @@ nonisolated enum PlayerStore {
     nonisolated private static func volumeMap() -> [String: Int] {
         guard let data = defaults.data(forKey: volumesKey) else { return [:] }
         return (try? JSONDecoder().decode([String: Int].self, from: data)) ?? [:]
+    }
+
+    nonisolated private static func volumeDates() -> [String: Date] {
+        guard let data = defaults.data(forKey: volumeDatesKey),
+              let raw = try? JSONDecoder().decode([String: TimeInterval].self, from: data) else {
+            return [:]
+        }
+        return raw.mapValues { Date(timeIntervalSince1970: $0) }
+    }
+
+    nonisolated private static func markFresh(_ playerID: String) {
+        var dates = volumeDates()
+        dates[playerID] = Date()
+        let raw = dates.mapValues { $0.timeIntervalSince1970 }
+        guard let data = try? JSONEncoder().encode(raw) else { return }
+        defaults.set(data, forKey: volumeDatesKey)
+    }
+
+    /// The timeline after a tap can run in a different process from the button.
+    nonisolated private static func flush() {
+        defaults.synchronize()
     }
 }
